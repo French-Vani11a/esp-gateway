@@ -1,0 +1,9 @@
+configuration:
+  pairing_code:
+    name: Pairing code
+    description: >-
+      The code from SmartAware (your site, Gateways, Pair gateway), for example K7M4-QX2A.
+      It works once, for 15 minutes. After pairing you can leave it as it is.
+  server:
+    name: SmartAware server
+    description: Leave this empty unless SmartAware asks you to change it.

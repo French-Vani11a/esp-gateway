@@ -1,0 +1,18 @@
+name: SmartAware Gateway
+version: "0.1.0"
+slug: smartaware_gateway
+description: Sends your sensor readings from Home Assistant to SmartAware.
+arch:
+  - aarch64
+  - amd64
+  - armv7
+init: false
+startup: application
+boot: auto
+# read-only use of Home Assistant's REST API (sensor states and names); no services are called
+homeassistant_api: true
+options:
+  pairing_code: ""
+schema:
+  pairing_code: "str?"
+  server: "url?"
