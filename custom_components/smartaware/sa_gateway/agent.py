@@ -48,6 +48,7 @@ class Agent:
         self.next_entity_catalog = t
         self.next_refresh_poll = t
         self.last_refresh_seen: str | None = None
+        self.refresh_polled = False         # has the first refresh poll answered yet?
         self.fails = 0                    # consecutive upload failures
         self.batch = BATCH
         self.ha_status, self.ha_error = "ok", None
@@ -172,15 +173,15 @@ class Agent:
         except BackendError as e:
             self._note_backend(e)
             return
-        if not requested:
-            return
-        if self.last_refresh_seen is None:      # first poll after start: don't act on an old request
+        if not self.refresh_polled:             # first answer after start: remember it, don't act on an old request
+            self.refresh_polled = True          # (also when there was none, so the first real click counts)
             self.last_refresh_seen = requested
             return
-        if requested == self.last_refresh_seen:
+        if not requested or requested == self.last_refresh_seen:
             return
         self.last_refresh_seen = requested
         log.info("refresh requested from UI")
+        self.refresh_config(now)                # pick up devices/sensors added since the last config read
         self.collect(now)
         self.upload(now)
         self.heartbeat(now)
