@@ -1,0 +1,46 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Connect to SmartAware",
+        "description": "In SmartAware, open your site, then Gateways, and click Pair gateway. Type the code you see here. It works once, for 15 minutes.",
+        "data": {
+          "pairing_code": "Pairing code"
+        },
+        "data_description": {
+          "pairing_code": "For example K7M4-QX2A. Capital letters and the dash do not matter."
+        },
+        "sections": {
+          "advanced": {
+            "name": "Advanced",
+            "data": {
+              "server": "SmartAware server"
+            },
+            "data_description": {
+              "server": "Leave this as it is unless SmartAware asks you to change it."
+            }
+          }
+        }
+      },
+      "reauth_confirm": {
+        "title": "Pair {name} again",
+        "description": "SmartAware no longer accepts this connection (the gateway was paired again or its key was removed). In SmartAware open the gateway, choose Pair again, and type the new code here.",
+        "data": {
+          "pairing_code": "Pairing code"
+        }
+      }
+    },
+    "error": {
+      "invalid_code": "This code is wrong, already used or more than 15 minutes old. Get a new code in SmartAware.",
+      "gateway_disabled": "This gateway is disabled in SmartAware. Ask your administrator to enable it.",
+      "too_many": "Too many wrong codes. Wait 10 minutes and try again.",
+      "cannot_connect": "Cannot reach SmartAware. Check that this Home Assistant has internet.",
+      "https_required": "The server address must start with https://",
+      "other_gateway": "This code belongs to a different gateway. Use a code made for this one."
+    },
+    "abort": {
+      "already_configured": "This gateway was already connected. Its connection has been renewed.",
+      "reauth_successful": "Connected again."
+    }
+  }
+}

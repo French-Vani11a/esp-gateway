@@ -1,0 +1,12 @@
+{
+  "domain": "smartaware",
+  "name": "SmartAware",
+  "codeowners": [],
+  "config_flow": true,
+  "documentation": "https://github.com/French-Vani11a/esp-gateway",
+  "integration_type": "service",
+  "iot_class": "cloud_push",
+  "loggers": ["sa"],
+  "requirements": [],
+  "version": "0.1.0"
+}
