@@ -8,13 +8,16 @@ filters to sensor IDs, and sends only IDs, friendly names and units to the backe
 and unrelated attributes are not retained.
 """
 import logging
-import math
 from datetime import datetime
 from urllib.parse import quote
 
 import httpx
 
-from .base import AdapterError, Mapping, Sample
+from .base import AdapterError, Mapping, Sample, state_to_sample
+
+# Entity domains offered when linking sensors (gate controllers use all of them; buttons are only operated)
+DOMAINS = ("sensor", "binary_sensor", "select", "number", "text", "button", "switch", "update")
+MANY = 8   # more entities than this: one GET /api/states instead of one request each
 
 log = logging.getLogger("sa.ha")
 
@@ -28,6 +31,20 @@ class HomeAssistantAdapter:
         self.missing: set[str] = set()
 
     def read(self, mappings: list[Mapping], now: datetime) -> list[Sample]:
+        if len(mappings) > MANY:
+            found = {s.get("entity_id"): s for s in self._all_states() if isinstance(s, dict)}
+            out = []
+            for m in mappings:
+                body = found.get(m.entity_id)
+                if body is None:
+                    if m.entity_id not in self.missing:
+                        log.warning("entity %s not found in Home Assistant", m.entity_id)
+                        self.missing.add(m.entity_id)
+                    out.append(Sample(m.mapping_id, now, None, None, "unavailable"))
+                    continue
+                self.missing.discard(m.entity_id)
+                out.append(self._sample(m, body, now))
+            return out
         out = []
         for m in mappings:
             try:
@@ -51,6 +68,21 @@ class HomeAssistantAdapter:
 
     def discover_entities(self) -> list[dict[str, str | None]]:
         """List selectable HA sensor IDs without forwarding their current states or attributes."""
+        return catalogue(self._all_states())
+
+    def execute(self, service: str, entity_id: str, data: dict) -> None:
+        """Call one Home Assistant service (POST /api/services/<domain>/<service>) for one entity."""
+        domain, name = service.split(".", 1)
+        try:
+            r = self.client.post(f"/api/services/{domain}/{name}", json={"entity_id": entity_id, **data})
+        except httpx.HTTPError as e:
+            raise AdapterError("unreachable", f"Home Assistant unreachable ({type(e).__name__})") from None
+        if r.status_code == 401:
+            raise AdapterError("auth_failed", "Home Assistant rejected the access token (401)")
+        if r.status_code >= 300:
+            raise AdapterError("error", f"Home Assistant refused the command (HTTP {r.status_code})")
+
+    def _all_states(self) -> list:
         try:
             r = self.client.get("/api/states")
         except httpx.HTTPError as e:
@@ -66,38 +98,42 @@ class HomeAssistantAdapter:
             raise AdapterError("error", "Home Assistant entity discovery returned invalid JSON") from e
         if not isinstance(states, list):
             raise AdapterError("error", "Home Assistant entity discovery returned an invalid response")
-        return catalogue(states)
+        return states
 
     @staticmethod
     def _sample(m: Mapping, body: dict, now: datetime) -> Sample:
-        state = body.get("state")
-        unit = (body.get("attributes") or {}).get("unit_of_measurement")
-        if state == "unavailable":
-            return Sample(m.mapping_id, now, None, None, "unavailable")
-        if state in ("unknown", None, ""):
-            return Sample(m.mapping_id, now, None, None, "unknown")
-        try:
-            v = float(state)
-        except (TypeError, ValueError):
-            return Sample(m.mapping_id, now, None, None, "unknown")  # non-numeric state for a numeric metric
-        if not math.isfinite(v):
-            return Sample(m.mapping_id, now, None, None, "unknown")
-        return Sample(m.mapping_id, now, v, unit, "good")
+        return state_to_sample(m, body, now)
+
+
+def _version(v) -> str | None:
+    return v.strip()[:120] if isinstance(v, str) and v.strip() else None
 
 
 def catalogue(states: list) -> list[dict[str, str | None]]:
-    """Selectable sensors from a list of HA states: IDs, names, units and device classes only, never states."""
+    """Selectable sensors from a list of HA states: IDs, names, units and device classes only, never readings.
+    Firmware facts ride along so SmartAware can show every device's firmware and warn about updates: the device's
+    software version (Home Assistant's device registry, sent by the integration) and, for update entities, the
+    installed / latest version and whether Home Assistant says an update is available."""
     entities = []
     for item in states:
         if not isinstance(item, dict):
             continue
         entity_id = item.get("entity_id")
-        if not isinstance(entity_id, str) or not entity_id.startswith("sensor."):
+        if not isinstance(entity_id, str) or entity_id.split(".", 1)[0] not in DOMAINS:
             continue
         attributes = item.get("attributes")
         if not isinstance(attributes, dict):
             attributes = {}
         text = lambda k: attributes.get(k) if isinstance(attributes.get(k), str) else None  # noqa: E731
-        entities.append({"entity_id": entity_id, "friendly_name": text("friendly_name"),
-                         "unit": text("unit_of_measurement"), "device_class": text("device_class")})
+        row = {"entity_id": entity_id, "friendly_name": text("friendly_name"),
+               "unit": text("unit_of_measurement"), "device_class": text("device_class")}
+        if isinstance(item.get("device"), str):   # the integration adds the Home Assistant device name
+            row["device"] = item["device"][:120]
+        if _version(item.get("sw_version")):     # ... and the device's firmware as Home Assistant knows it
+            row["sw_version"] = _version(item.get("sw_version"))
+        if entity_id.startswith("update."):
+            row["installed_version"] = _version(attributes.get("installed_version"))
+            row["latest_version"] = _version(attributes.get("latest_version"))
+            row["update_available"] = {"on": True, "off": False}.get(item.get("state"))   # unknown: not guessed
+        entities.append(row)
     return entities

@@ -42,5 +42,8 @@ class BackendClient:
     def post_heartbeat(self, payload: dict) -> dict:
         return self._req("POST", "/heartbeat", json=payload)
 
+    def post_command_result(self, command_id: str, ok: bool, message: str | None) -> dict:
+        return self._req("POST", f"/commands/{command_id}/result", json={"ok": ok, "message": message})
+
     def push_entity_catalogue(self, entities: list[dict[str, str | None]]) -> dict:
         return self._req("POST", "/entities", json={"entities": entities})

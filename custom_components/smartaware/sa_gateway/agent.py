@@ -13,7 +13,7 @@ import random
 from datetime import datetime, timedelta, timezone
 
 from . import __version__
-from .adapters.base import AdapterError, Mapping, SourceAdapter
+from .adapters.base import AdapterError, Mapping, Sample, SourceAdapter, check_service
 from .buffer import Buffer
 from .client import BackendClient, BackendError
 
@@ -22,6 +22,8 @@ BATCH = 500
 CONFIG_REFRESH_S = 300
 ENTITY_CATALOG_REFRESH_S = 300
 DEFAULT_CFG = {"collection_interval_s": 30, "upload_interval_s": 60, "heartbeat_interval_s": 60, "mappings": []}
+KEEPALIVE_S = 300      # "change" readings are sent again after this long even when nothing changed
+SLOW_S = 300           # "slow" readings (gate controller health) at most this often
 
 
 def utcnow() -> datetime:
@@ -55,6 +57,9 @@ class Agent:
         self.backend_error: str | None = None
         self.auth_rejected = False        # the server refused our key (it was revoked or replaced)
         self.rejected_total = 0
+        self.next_fast = t
+        self.last_sent: dict[str, tuple] = {}   # mapping_id -> (value, text, quality, observed_at) last buffered
+        self.commands_done: set[str] = set()     # command ids already carried out (never twice)
 
     # -- helpers -------------------------------------------------------------------------------
     def _iv(self, key: str) -> timedelta:
@@ -74,24 +79,121 @@ class Agent:
             self._note_backend(e)
             self.next_config = now + timedelta(seconds=30 if not self.have_cfg else CONFIG_REFRESH_S)
 
-    def collect(self, now: datetime) -> None:
-        self.next_collect = now + self._iv("collection_interval_s")
-        mappings = [Mapping(m["mapping_id"], m["entity_id"], m["metric"]) for m in self.cfg.get("mappings", [])]
-        if not mappings:
-            return
+    def _mappings(self) -> list[Mapping]:
+        return [Mapping(m["mapping_id"], m["entity_id"], m["metric"], m.get("kind", "number"), m.get("report", "always"))
+                for m in self.cfg.get("mappings", [])]
+
+    def _fast_s(self) -> int | None:
+        """Gate controllers: the server asks for a short poll (commands, gate movement, remote presses)."""
+        v = self.cfg.get("poll_interval_s")
+        return max(1, int(v)) if v else None
+
+    def _read(self, mappings: list[Mapping], now: datetime) -> list[Sample] | None:
         try:
             samples = self.adapter.read(mappings, now)
         except AdapterError as e:
             if (self.ha_status, self.ha_error) != (e.kind, str(e)):
                 log.error("source failure (%s): %s", e.kind, e)
             self.ha_status, self.ha_error = e.kind, str(e)
-            return
+            return None
         if self.ha_status != "ok":
             log.info("source recovered")
         self.ha_status, self.ha_error = "ok", None
-        self.buf.add([{
-            "mapping_id": s.mapping_id, "observed_at": s.observed_at.isoformat(), "value": s.value, "unit": s.unit,
-            "quality": s.quality, "dedup_key": dedup_key(s.mapping_id, s.observed_at)} for s in samples])
+        return samples
+
+    def _keep(self, samples: list[Sample], modes: dict[str, str], now: datetime, force: bool = False) -> int:
+        """Buffer what should be sent: everything for "always", changes (+ keepalive) for "change", and "slow" ones
+        every few minutes. Returns how many changed "change" readings were buffered."""
+        rows, changed = [], 0
+        for s in samples:
+            mode = modes.get(s.mapping_id, "always")
+            key = (s.value, s.text, s.quality)
+            last = self.last_sent.get(s.mapping_id)
+            if mode == "change" and not force:
+                if last and last[:3] == key and (now - last[3]).total_seconds() < KEEPALIVE_S:
+                    continue
+                if not last or last[:3] != key:
+                    changed += 1
+            elif mode == "slow" and not force and last and (now - last[3]).total_seconds() < SLOW_S:
+                continue
+            self.last_sent[s.mapping_id] = (*key, now)
+            row = {"mapping_id": s.mapping_id, "observed_at": s.observed_at.isoformat(), "value": s.value, "unit": s.unit,
+                   "quality": s.quality, "dedup_key": dedup_key(s.mapping_id, s.observed_at)}
+            if s.text is not None:
+                row["text"] = s.text
+            rows.append(row)
+        if rows:
+            self.buf.add(rows)
+        return changed
+
+    def collect(self, now: datetime, force: bool = False) -> None:
+        self.next_collect = now + self._iv("collection_interval_s")
+        fast = self._fast_s() is not None
+        mappings = [m for m in self._mappings() if m.report != "never" and not (fast and m.report == "change")]
+        if not mappings:
+            return
+        samples = self._read(mappings, now)
+        if samples is not None:
+            self._keep(samples, {m.mapping_id: m.report for m in mappings}, now, force)
+
+    def fast_collect(self, now: datetime, force: bool = False) -> None:
+        """Gate position, zones and remotes: read every couple of seconds, send only what changed, and upload at once
+        when something did, so the portal and the alerts follow the gate closely."""
+        fast = self._fast_s()
+        self.next_fast = now + timedelta(seconds=fast or 30)
+        mappings = [m for m in self._mappings() if m.report == "change"]
+        if not fast or not mappings:
+            return
+        modes = {m.mapping_id: "change" for m in mappings}
+        changed = 0
+        drain = getattr(self.adapter, "drain_changes", None)
+        if drain:   # the integration hears every change from Home Assistant, even a press shorter than the poll
+            changed += self._keep(drain(mappings), modes, now)
+        samples = self._read(mappings, now)
+        if samples is not None:
+            changed += self._keep(samples, modes, now, force)
+        if changed:
+            self.upload(now)
+
+    def run_commands(self, commands: list[dict], now: datetime) -> None:
+        """Carry out gate commands from the server: only for entities this gateway was given, only allowed services,
+        only before they expire, each once. The answer goes back to the server."""
+        execute = getattr(self.adapter, "execute", None)
+        known = {m.entity_id for m in self._mappings()}
+        for c in commands:
+            cid = str(c.get("id"))
+            if cid in self.commands_done:
+                continue
+            self.commands_done.add(cid)
+            entity, service, data = c.get("entity_id", ""), c.get("service", ""), c.get("data") or {}
+            why = None
+            if execute is None:
+                why = "this gateway cannot operate devices"
+            elif entity not in known:
+                why = "not one of this gateway's linked entities"
+            elif not isinstance(data, dict):
+                why = "unexpected data"
+            elif (c.get("expires_in") or 0) <= 0:
+                why = "too late: the request expired"
+            else:
+                why = check_service(service, entity, data)
+            ok = why is None
+            if ok:
+                try:
+                    execute(service, entity, data)
+                    log.info("command %s: %s on %s done", cid, service, entity)
+                except AdapterError as e:
+                    ok, why = False, str(e)
+            if not ok:
+                log.warning("command %s refused or failed: %s", cid, why)
+            try:
+                self.client.post_command_result(cid, ok, None if ok else why)
+            except BackendError as e:
+                self._note_backend(e)
+        if len(self.commands_done) > 1000:
+            self.commands_done = set(list(self.commands_done)[-200:])
+        if commands:
+            self.next_fast = now   # show the result (gate moving, setting changed) straight away
 
     def upload(self, now: datetime) -> None:
         self.next_upload = now + self._iv("upload_interval_s")
@@ -167,12 +269,15 @@ class Agent:
 
     def check_refresh_request(self, now: datetime) -> None:
         """Poll for a UI 'refresh now' request; if new, collect, upload and heartbeat immediately."""
-        self.next_refresh_poll = now + timedelta(seconds=self.min_interval)
+        self.next_refresh_poll = now + timedelta(seconds=self._fast_s() or self.min_interval)
         try:
-            requested = self.client.get_refresh_request().get("requested_at")
+            answer = self.client.get_refresh_request()
         except BackendError as e:
             self._note_backend(e)
             return
+        requested = answer.get("requested_at")
+        if answer.get("commands"):
+            self.run_commands(answer["commands"], now)
         if not self.refresh_polled:             # first answer after start: remember it, don't act on an old request
             self.refresh_polled = True          # (also when there was none, so the first real click counts)
             self.last_refresh_seen = requested
@@ -182,7 +287,8 @@ class Agent:
         self.last_refresh_seen = requested
         log.info("refresh requested from UI")
         self.refresh_config(now)                # pick up devices/sensors added since the last config read
-        self.collect(now)
+        self.collect(now, force=True)
+        self.fast_collect(now, force=True)
         self.upload(now)
         self.heartbeat(now)
 
@@ -194,6 +300,8 @@ class Agent:
             self.refresh_config(now)
         if now >= self.next_collect:
             self.collect(now)
+        if now >= self.next_fast:
+            self.fast_collect(now)
         if now >= self.next_upload:
             self.upload(now)
         if now >= self.next_heartbeat:
