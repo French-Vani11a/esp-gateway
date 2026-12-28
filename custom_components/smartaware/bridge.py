@@ -70,8 +70,12 @@ class Bridge:
                     row["device"] = dev.name_by_user or dev.name
                     if isinstance(dev.sw_version, str):   # the device's firmware, shown on every device's page
                         row["sw_version"] = dev.sw_version
-                if s.domain == "update":   # installed / latest version for "firmware update available"
-                    row["attributes"] |= {k: s.attributes[k] for k in ("installed_version", "latest_version")
+                    for k in ("manufacturer", "model", "hw_version"):   # what hardware it is
+                        if isinstance(getattr(dev, k, None), str):
+                            row[k] = getattr(dev, k)
+                if s.domain == "update":   # versions, release notes and progress for "firmware update available"
+                    row["attributes"] |= {k: s.attributes[k] for k in ("installed_version", "latest_version", "release_summary",
+                                                                       "release_url", "title", "in_progress", "update_percentage")
                                           if k in s.attributes}
                 out.append(row)
             return out

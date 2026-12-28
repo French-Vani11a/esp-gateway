@@ -109,6 +109,15 @@ def _version(v) -> str | None:
     return v.strip()[:120] if isinstance(v, str) and v.strip() else None
 
 
+def _words(v, n: int) -> str | None:
+    return " ".join(v.split())[:n] if isinstance(v, str) and v.strip() else None
+
+
+def _link(v) -> str | None:
+    """A release-notes address: plain https/http only, never anything a browser would run."""
+    return v.strip()[:255] if isinstance(v, str) and v.strip().lower().startswith(("https://", "http://")) else None
+
+
 def catalogue(states: list) -> list[dict[str, str | None]]:
     """Selectable sensors from a list of HA states: IDs, names, units and device classes only, never readings.
     Firmware facts ride along so SmartAware can show every device's firmware and warn about updates: the device's
@@ -131,9 +140,19 @@ def catalogue(states: list) -> list[dict[str, str | None]]:
             row["device"] = item["device"][:120]
         if _version(item.get("sw_version")):     # ... and the device's firmware as Home Assistant knows it
             row["sw_version"] = _version(item.get("sw_version"))
+        for k in ("manufacturer", "model", "hw_version"):   # ... and what hardware it is (device registry)
+            if _version(item.get(k)):
+                row[k] = _version(item.get(k))
         if entity_id.startswith("update."):
             row["installed_version"] = _version(attributes.get("installed_version"))
             row["latest_version"] = _version(attributes.get("latest_version"))
             row["update_available"] = {"on": True, "off": False}.get(item.get("state"))   # unknown: not guessed
+            row["release_summary"] = _words(attributes.get("release_summary"), 255)
+            row["release_url"] = _link(attributes.get("release_url"))
+            row["update_title"] = _words(attributes.get("title"), 120)
+            ip = attributes.get("in_progress")
+            row["in_progress"] = ip if isinstance(ip, bool) else (True if isinstance(ip, int) and not isinstance(ip, bool) else None)
+            pct = attributes.get("update_percentage", ip if isinstance(ip, int) and not isinstance(ip, bool) else None)
+            row["update_percentage"] = int(pct) if isinstance(pct, (int, float)) and not isinstance(pct, bool) and 0 <= pct <= 100 else None
         entities.append(row)
     return entities

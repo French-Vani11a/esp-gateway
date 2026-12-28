@@ -21,6 +21,8 @@ log = logging.getLogger("sa.agent")
 BATCH = 500
 CONFIG_REFRESH_S = 300
 ENTITY_CATALOG_REFRESH_S = 300
+CATALOGUE_FAST_S = 15        # while a firmware install is under way
+CATALOGUE_WATCH_S = 600
 DEFAULT_CFG = {"collection_interval_s": 30, "upload_interval_s": 60, "heartbeat_interval_s": 60, "mappings": []}
 KEEPALIVE_S = 300      # "change" readings are sent again after this long even when nothing changed
 SLOW_S = 300           # "slow" readings (gate controller health) at most this often
@@ -48,6 +50,7 @@ class Agent:
         t = clock()
         self.next_collect = self.next_upload = self.next_heartbeat = self.next_config = t
         self.next_entity_catalog = t
+        self.catalogue_watch_until = t      # after a firmware install: send the entity list often (progress, version)
         self.next_refresh_poll = t
         self.last_refresh_seen: str | None = None
         self.refresh_polled = False         # has the first refresh poll answered yet?
@@ -182,6 +185,9 @@ class Agent:
                 try:
                     execute(service, entity, data)
                     log.info("command %s: %s on %s done", cid, service, entity)
+                    if service == "update.install":
+                        self.catalogue_watch_until = now + timedelta(seconds=CATALOGUE_WATCH_S)
+                        self.next_entity_catalog = now + timedelta(seconds=2)
                 except AdapterError as e:
                     ok, why = False, str(e)
             if not ok:
@@ -265,7 +271,8 @@ class Agent:
                 log.info("pushed %d HA entities to backend", len(entities))
         except (AdapterError, BackendError) as e:
             log.warning("entity catalogue push failed: %s", e)
-        self.next_entity_catalog = now + timedelta(seconds=ENTITY_CATALOG_REFRESH_S)
+        self.next_entity_catalog = now + timedelta(seconds=CATALOGUE_FAST_S if now < self.catalogue_watch_until
+                                                   else ENTITY_CATALOG_REFRESH_S)
 
     def check_refresh_request(self, now: datetime) -> None:
         """Poll for a UI 'refresh now' request; if new, collect, upload and heartbeat immediately."""
